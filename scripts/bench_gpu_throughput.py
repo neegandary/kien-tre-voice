@@ -114,6 +114,9 @@ LONG180_TEXT = "\n\n".join(
 )
 
 PCM_RATE_RE = re.compile(r"rate=(\d+)", re.IGNORECASE)
+PCM_CONTENT_TYPES = frozenset({"audio/pcm", "audio/l16"})
+WAV_CONTENT_TYPES = frozenset({"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"})
+PCM_ENCODINGS = frozenset({"signed-int", "pcm", "s16le", "linear16", "l16"})
 
 
 def parse_base_url(raw_url: str) -> tuple[str, str, int, str]:
@@ -168,6 +171,19 @@ def parse_header_float(headers: Any, name: str) -> float | None:
         return None
 
 
+def parse_media_type(content_type: str) -> tuple[str, dict[str, str]]:
+    """Parse a Content-Type header into (lowercased_media_type, lowercased_params)."""
+    parts = [p.strip() for p in (content_type or "").split(";")]
+    media_type = parts[0].lower() if parts else ""
+    params: dict[str, str] = {}
+    for item in parts[1:]:
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        params[k.strip().lower()] = v.strip().strip('"').strip().lower()
+    return media_type, params
+
+
 def parse_pcm_rate(content_type: str, fallback: int) -> int:
     m = PCM_RATE_RE.search(content_type or "")
     if m:
@@ -180,14 +196,80 @@ def parse_pcm_rate(content_type: str, fallback: int) -> int:
     return fallback
 
 
+def validate_pcm_content_type(content_type: str, fallback_sr: int) -> tuple[int, int, int]:
+    """Validate PCM stream Content-Type and return (sample_rate, channels, sampwidth)."""
+    media_type, params = parse_media_type(content_type)
+    if media_type not in PCM_CONTENT_TYPES:
+        raise ValueError(
+            f"Unexpected Content-Type for PCM stream: {content_type!r} (expected audio/pcm)"
+        )
+
+    if "rate" in params:
+        try:
+            sample_rate = int(params["rate"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid PCM rate parameter: {params['rate']!r}") from exc
+        if sample_rate <= 0:
+            raise ValueError(f"Invalid PCM rate parameter: {sample_rate}")
+    else:
+        sample_rate = fallback_sr
+        if sample_rate <= 0:
+            raise ValueError(f"Invalid fallback PCM sample rate: {sample_rate}")
+
+    if "bits" in params:
+        try:
+            bits = int(params["bits"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid PCM bits parameter: {params['bits']!r}") from exc
+        if bits not in (8, 16, 24, 32):
+            raise ValueError(f"Invalid PCM bits parameter: {bits}")
+    else:
+        bits = 16
+    sampwidth = bits // 8
+
+    if "channels" in params:
+        try:
+            channels = int(params["channels"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid PCM channels parameter: {params['channels']!r}") from exc
+        if channels < 1:
+            raise ValueError(f"Invalid PCM channels parameter: {channels}")
+    else:
+        channels = 1
+
+    if "encoding" in params and params["encoding"] not in PCM_ENCODINGS:
+        raise ValueError(f"Unsupported PCM encoding parameter: {params['encoding']!r}")
+
+    return sample_rate, channels, sampwidth
+
+
 def wav_duration_seconds(wav_bytes: bytes) -> tuple[float, int, int, int]:
-    """Return (duration_secs, sample_rate, channels, sample_width)."""
+    """Validate WAV header & actual PCM frame bytes, returning (duration_secs, sample_rate, channels, sample_width)."""
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         sr = wf.getframerate()
         frames = wf.getnframes()
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
-        duration = frames / float(sr) if sr > 0 else 0.0
+        if sr <= 0 or channels <= 0 or sampwidth <= 0:
+            raise ValueError(
+                f"Invalid WAV parameters: sample_rate={sr}, channels={channels}, sampwidth={sampwidth}"
+            )
+        if frames <= 0:
+            raise ValueError("WAV header declares 0 audio frames")
+        frame_size = channels * sampwidth
+        expected_pcm_bytes = frames * frame_size
+        if expected_pcm_bytes > len(wav_bytes):
+            raise ValueError(
+                f"Truncated WAV audio data: header declares {frames} frames "
+                f"({expected_pcm_bytes} bytes), but total payload is only {len(wav_bytes)} bytes"
+            )
+        pcm_bytes = wf.readframes(frames)
+        if len(pcm_bytes) != expected_pcm_bytes:
+            raise ValueError(
+                f"Truncated WAV audio data: header declares {frames} frames "
+                f"({expected_pcm_bytes} bytes), but only {len(pcm_bytes)} bytes present"
+            )
+        duration = frames / float(sr)
         return duration, sr, channels, sampwidth
 
 
@@ -231,7 +313,28 @@ def post_speech_batch(
     if status != 200:
         raise RuntimeError(f"Unexpected HTTP {status} from /v1/audio/speech")
 
-    audio_secs, sample_rate, channels, sampwidth = wav_duration_seconds(wav_bytes)
+    ct = headers.get("Content-Type") or ""
+    media_type, _ = parse_media_type(ct)
+    if media_type not in WAV_CONTENT_TYPES:
+        raise RuntimeError(
+            f"Unexpected Content-Type for WAV response: {ct!r} (expected audio/wav)"
+        )
+
+    expected_len_hdr = headers.get("Content-Length")
+    if expected_len_hdr is not None:
+        try:
+            expected_len = int(str(expected_len_hdr).strip())
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid Content-Length header: {expected_len_hdr!r}") from exc
+        if len(wav_bytes) != expected_len:
+            raise RuntimeError(
+                f"Truncated WAV response: got {len(wav_bytes)} bytes, expected Content-Length {expected_len}"
+            )
+
+    try:
+        audio_secs, sample_rate, channels, sampwidth = wav_duration_seconds(wav_bytes)
+    except (wave.Error, ValueError) as exc:
+        raise RuntimeError(f"Invalid/truncated WAV response: {exc}") from exc
     if audio_secs <= 0.0:
         raise RuntimeError("Returned WAV audio has 0.0s duration")
 
@@ -452,6 +555,7 @@ def _stream_worker(
     total_bytes = 0
     chunks = 0
     sample_rate = default_sr
+    frame_bytes = 2
     t_req_start = 0.0
     t_headers = 0.0
     t_first_byte: float | None = None
@@ -490,9 +594,49 @@ def _stream_worker(
             }
 
         ct = resp.getheader("Content-Type") or ""
-        sample_rate = parse_pcm_rate(ct, default_sr)
+        try:
+            sample_rate, channels, sampwidth = validate_pcm_content_type(ct, default_sr)
+        except ValueError as exc:
+            body_preview = resp.read(300).decode("utf-8", errors="replace")
+            return {
+                "idx": idx,
+                "ok": False,
+                "http_error": True,
+                "truncated": False,
+                "status": status,
+                "error": f"{exc}; body={body_preview!r}",
+                "total_bytes": 0,
+                "audio_secs": 0.0,
+            }
+        frame_bytes = channels * sampwidth
+
         expected_len = resp.getheader("Content-Length")
-        expected_bytes = int(expected_len) if expected_len and expected_len.isdigit() else None
+        expected_bytes: int | None = None
+        if expected_len is not None:
+            try:
+                expected_bytes = int(expected_len.strip())
+            except ValueError:
+                return {
+                    "idx": idx,
+                    "ok": False,
+                    "http_error": True,
+                    "truncated": False,
+                    "status": status,
+                    "error": f"Invalid Content-Length header: {expected_len!r}",
+                    "total_bytes": 0,
+                    "audio_secs": 0.0,
+                }
+            if expected_bytes < 0:
+                return {
+                    "idx": idx,
+                    "ok": False,
+                    "http_error": True,
+                    "truncated": False,
+                    "status": status,
+                    "error": f"Invalid negative Content-Length header: {expected_bytes}",
+                    "total_bytes": 0,
+                    "audio_secs": 0.0,
+                }
 
         # Read with read1() so TTFA captures the very first available audio bytes
         # without blocking to fill a fixed-size buffer.
@@ -510,12 +654,14 @@ def _stream_worker(
         truncated_reason: str | None = None
         if total_bytes == 0:
             truncated_reason = "empty body (0 audio bytes)"
-        elif total_bytes % 2 != 0:
-            truncated_reason = f"odd PCM byte count ({total_bytes})"
+        elif total_bytes % frame_bytes != 0:
+            truncated_reason = (
+                f"misaligned PCM byte count ({total_bytes}, frame_bytes={frame_bytes})"
+            )
         elif expected_bytes is not None and total_bytes != expected_bytes:
             truncated_reason = f"got {total_bytes} bytes, expected Content-Length {expected_bytes}"
 
-        audio_secs = (total_bytes / 2.0) / float(sample_rate) if sample_rate > 0 else 0.0
+        audio_secs = (total_bytes / float(frame_bytes)) / float(sample_rate) if sample_rate > 0 else 0.0
         if truncated_reason is None and audio_secs < 0.5:
             truncated_reason = f"suspiciously short stream ({audio_secs:.3f}s)"
 
@@ -540,7 +686,7 @@ def _stream_worker(
         }
     except http.client.IncompleteRead as exc:
         total_bytes += len(exc.partial or b"")
-        audio_secs = (total_bytes / 2.0) / float(sample_rate) if sample_rate > 0 else 0.0
+        audio_secs = (total_bytes / float(frame_bytes)) / float(sample_rate) if sample_rate > 0 else 0.0
         return {
             "idx": idx,
             "ok": False,
@@ -554,7 +700,7 @@ def _stream_worker(
         }
     except (OSError, http.client.HTTPException) as exc:
         is_truncated = headers_received and status == 200
-        audio_secs = (total_bytes / 2.0) / float(sample_rate) if sample_rate > 0 else 0.0
+        audio_secs = (total_bytes / float(frame_bytes)) / float(sample_rate) if sample_rate > 0 else 0.0
         return {
             "idx": idx,
             "ok": False,
