@@ -38,7 +38,7 @@ Thư mục secrets dùng mode 0700 trên Linux. File secret bên trong dùng 064
 Trên máy chủ sạch, clone đúng nhánh triển khai rồi cài gateway và tạo config bằng domain thật:
 
 ```sh
-git clone --branch feat/kientre-voice-service --single-branch https://github.com/neegandary/kien-tre-voice.git
+git clone --branch main --single-branch https://github.com/neegandary/kien-tre-voice.git
 cd kien-tre-voice
 cd gateway
 npm ci
@@ -169,4 +169,4 @@ Chưa có nghiệm thu HTTPS/domain thật, OAuth, giao diện Tools, GPU hostin
 - Docker build gateway thành công; gateway chạy user `node`, filesystem chỉ đọc ngoài volume dữ liệu. Engine image `ghcr.io/vuisme/vieneu-tts-rust:0.2.8` tải Q8 và healthy với Bearer auth.
 - Smoke với engine thật qua MCP: WAV 284.204 byte, MP3 70.317 byte; cả hai completed, tải không khóa bị 401, job thử được xóa sau kiểm.
 - `docker compose --profile https config --quiet` và Caddy 2.11 `validate`: đạt. Không mở cổng HTTPS/domain thật trong lần kiểm này.
-- Secret và node_modules được Git ignore. Mã gateway và cấu hình triển khai nằm trên nhánh `feat/kientre-voice-service`.
+- Secret và node_modules được Git ignore. Mã gateway và cấu hình triển khai được bàn giao trên nhánh `main`.
