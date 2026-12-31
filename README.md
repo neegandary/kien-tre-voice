@@ -1,5 +1,7 @@
 # VieNeu-TTS-Rust
 
+> **Kiến Trẻ fork:** API + remote MCP gateway và Docker/HTTPS deployment nằm ở [docs/KIENTRE-HOSTING.md](docs/KIENTRE-HOSTING.md). Engine Rust upstream được giữ nguyên. Gateway đang được chuẩn bị và kiểm chứng riêng; chưa triển khai domain production.
+
 [![CI](https://github.com/vuisme/VieNeu-TTS-Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/vuisme/VieNeu-TTS-Rust/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/vuisme/VieNeu-TTS-Rust?color=f97316&label=Release)](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-22d3ee.svg)](LICENSE)

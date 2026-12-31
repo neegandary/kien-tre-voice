@@ -26,3 +26,8 @@
 # Python bytecode (bench scripts)
 __pycache__/
 *.pyc
+
+/gateway/node_modules/
+/deploy/.env
+/deploy/secrets/
+/gateway/data/

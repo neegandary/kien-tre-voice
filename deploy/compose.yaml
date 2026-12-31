@@ -1,0 +1,92 @@
+name: kientre-voice
+
+services:
+  vieneu:
+    image: ghcr.io/vuisme/vieneu-tts-rust:0.2.8
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - 'export VIENEU_API_KEY="$$(cat /run/secrets/engine_key)"; exec vieneu serve --auto-download --host 0.0.0.0 --port 8080'
+    environment:
+      VIENEU_MODEL: ${VIENEU_MODEL:-q8}
+      VIENEU_DEVICE: cpu
+      VIENEU_IDLE_TIMEOUT: "0"
+    secrets: [engine_key]
+    volumes:
+      - models:/app/models
+      - voices:/app/voices
+    tmpfs: [/tmp:size=128m]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10m
+      retries: 5
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  gateway:
+    container_name: kientre-voice-gateway
+    build: ../gateway
+    restart: unless-stopped
+    init: true
+    environment:
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Run gateway setup first}
+      DATA_DIR: /data
+      VIENEU_URL: http://vieneu:8080
+      ENGINE_KEY_FILE: /run/secrets/engine_key
+      CLIENTS_FILE: /run/secrets/voice_clients
+      MAX_JOBS: ${MAX_JOBS:-500}
+      MAX_PENDING: ${MAX_PENDING:-20}
+      ENGINE_TIMEOUT_MS: ${ENGINE_TIMEOUT_MS:-180000}
+    secrets: [engine_key, voice_clients]
+    volumes: [audio:/data]
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      vieneu: { condition: service_healthy }
+    read_only: true
+    tmpfs: [/tmp:size=32m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 384m
+    cpus: 1.0
+    pids_limit: 128
+    stop_grace_period: 200s
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  caddy:
+    image: caddy:2.11-alpine
+    profiles: [https]
+    restart: unless-stopped
+    environment:
+      VOICE_DOMAIN: ${VOICE_DOMAIN:?Set your real domain}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [gateway]
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+secrets:
+  engine_key: { file: ./secrets/engine-key }
+  voice_clients: { file: ./secrets/clients.json }
+
+volumes:
+  models:
+  voices:
+  audio:
+  caddy_data:
+  caddy_config:

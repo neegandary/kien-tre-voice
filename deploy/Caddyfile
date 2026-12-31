@@ -1,0 +1,7 @@
+{$VOICE_DOMAIN} {
+	header Strict-Transport-Security "max-age=31536000"
+	request_body {
+		max_size 64KB
+	}
+	reverse_proxy gateway:3000
+}
